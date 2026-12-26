@@ -1,6 +1,12 @@
 # Zoom Chat Split
 
-Chrome add-on that splits Zoom web meeting chat into "Everyone" and one conversation per person who direct-messages you. Load it unpacked from this folder in chrome://extensions.
+Chrome add-on that splits Zoom web meeting chat into "Everyone" and one conversation per person who direct-messages you.
+
+**Install (updates itself):** with Tampermonkey, open [zoom-chat-split.user.js](https://raw.githubusercontent.com/juscallmechris/zoom-chat-split/main/dist/zoom-chat-split.user.js) and click Install.
+
+**Or as a Chrome add-on (no auto-update):** load this folder unpacked in chrome://extensions. Use only one of the two at a time.
+
+Build the userscript: `node build.js` writes `dist/`.
 
 Test: `node test/run.js` loads the add-on in Chromium (needs Playwright) against `test/mock.html`, a stand-in for Zoom's chat.
 
