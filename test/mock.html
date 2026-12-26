@@ -1,0 +1,93 @@
+<!DOCTYPE html><meta charset="utf-8"><title>Mock Zoom chat</title>
+<!-- Stand-in for Zoom's web chat. Class names, nesting, labels and reply/reaction
+     behaviour follow Zoom's published web client (@zoom/meetingsdk 6.10.5). -->
+<style>
+body{margin:0;font:13px sans-serif;background:#111}
+.window-content{position:relative;width:380px;height:600px;background:#fff}
+.chat-container{height:600px;display:flex;flex-direction:column}
+[data-virtuoso-scroller]{flex:1;overflow-y:auto;position:relative}
+.item{position:absolute;left:0;right:0;height:70px;overflow:hidden}
+.new-chat-message__options,.new-chat-message__options-vote,.menu{display:none}.menu.show{display:block}
+.chat-rtf-box__editor-wrapper [contenteditable]{min-height:20px;border:1px solid #999}
+</style>
+<footer class="footer"><div class="footer-chat-button"><button>Chat</button></div></footer>
+<div class="window-content"><div class="chat-container">
+  <div data-virtuoso-scroller="true"><div id="pad"></div></div>
+  <div class="chat-container__chat-footer">
+    <div class="chat-receiver-list"><button id="chatReceiverMenu" aria-expanded="false"><span class="chat-receiver-list__receiverName">Everyone</span></button><div class="menu"></div></div>
+    <div id="main"></div>
+  </div>
+</div></div>
+<script>
+var H = 70, ME = 100, sent = [], votes = [], n = 0;
+var svg = function (c) { return "data:image/svg+xml," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><text y="19" font-size="19">' + c + "</text></svg>"); };
+var EMO = [["Clap", "👏"], ["Thumbs Up", "👍"], ["Joy", "😂"], ["Heart", "❤️"]];
+var people = { 100: "Chris", 1: "Ana", 2: "Ben", 0: "Everyone" };
+var chat = [], sc = document.querySelector("[data-virtuoso-scroller]"), pad = document.getElementById("pad");
+function add(from, to, text, root) {
+  var m = { id: "m" + ++n, from: from, to: to, text: text, root: root || null, votes: {} };
+  if (!root) chat.push(m);
+  else { var i = chat.findIndex(function (x) { return x.id === root; }) + 1; while (chat[i] && chat[i].root === root && !chat[i].input) i++; chat.splice(i, 0, m); }
+  draw(); if (!root) { sc.scrollTop = sc.scrollHeight; draw(); }
+  return m.id;
+}
+function h(html) { var d = document.createElement("div"); d.innerHTML = html; return d.firstElementChild; }
+function editor(onSend) {
+  var w = h('<div class="chat-rtf-box__chat-textarea-wrapper"><div class="chat-rtf-box__editor-outer"><div class="chat-rtf-box__editor-wrapper"><div class="ProseMirror" contenteditable="true"></div></div><div class="chat-rtf-box__bottom"><button class="chat-rtf-box__send" disabled aria-label="send">&gt;</button></div></div></div>');
+  var e = w.querySelector(".ProseMirror"), b = w.querySelector(".chat-rtf-box__send");
+  e.addEventListener("input", function () { setTimeout(function () { b.disabled = !e.innerText.trim(); }, window.slow || 20); });
+  b.onclick = function () { var t = e.innerText.trim(); if (!t || window.jam) return; setTimeout(function () { e.textContent = ""; b.disabled = true; onSend(t); }, 60); };
+  return w;
+}
+var recv = 0, menu = document.querySelector(".menu"), rb = document.getElementById("chatReceiverMenu");
+document.getElementById("main").append(editor(function (t) { sent.push({ to: people[recv], text: t }); add(ME, recv, t); }));
+rb.onclick = function () {
+  var open = rb.getAttribute("aria-expanded") !== "true"; rb.setAttribute("aria-expanded", open); menu.className = "menu" + (open ? " show" : ""); menu.textContent = "";
+  if (open) [0, 1, 2].forEach(function (id) {
+    var a = h('<a class="chat-receiver-list__menu-item"><span class="chat-receiver-list__label"></span></a>');
+    a.firstChild.textContent = id ? people[id] : "Everyone in Meeting"; // what a host sees
+    a.onclick = function () { recv = id; document.querySelector(".chat-receiver-list__receiverName").textContent = people[id]; rb.click(); }; menu.append(a);
+  });
+};
+function reply(m) {
+  var root = m.root || m.id; if (chat.some(function (x) { return x.input && x.root === root; })) return;
+  var i = chat.findIndex(function (x) { return x.id === root; }) + 1; while (chat[i] && chat[i].root === root) i++;
+  var row = { id: "in" + ++n, input: true, root: root }, r = chat.find(function (x) { return x.id === root; });
+  row.el = editor(function (t) { sent.push({ to: r.to ? people[r.from === ME ? r.to : r.from] : "Everyone", text: t, root: root }); add(ME, r.to ? (r.from === ME ? r.to : r.from) : 0, t, root); });
+  row.el.addEventListener("focusout", function () { setTimeout(function () { if (!row.el.contains(document.activeElement) && !row.el.innerText.replace(">", "").trim()) { chat = chat.filter(function (x) { return x !== row; }); draw(); } }, 300); });
+  chat.splice(i, 0, row); draw(); setTimeout(function () { row.el.querySelector(".ProseMirror").focus(); }, 10);
+}
+function vote(m, i) { var v = m.votes[i] || (m.votes[i] = []), k = v.indexOf(ME); if (k < 0) v.push(ME); else v.splice(k, 1); if (!v.length) delete m.votes[i]; votes.push([m.id, EMO[i][0]]); setTimeout(draw, 50); }
+function draw() {
+  pad.style.height = chat.length * H + "px";
+  var focus = document.activeElement;
+  sc.querySelectorAll(".item").forEach(function (e) { if (!e.contains(focus)) e.remove(); });
+  var a = Math.floor(sc.scrollTop / H), z = Math.ceil((sc.scrollTop + sc.clientHeight) / H);
+  chat.forEach(function (m, i) {
+    if (i < a || i >= z) return;
+    var it;
+    if (m.input) { if (m.el.isConnected) { m.el.closest(".item").style.top = i * H + "px"; m.el.closest(".item").setAttribute("data-index", i); return; }
+      it = h('<div class="item"><div data-id="' + m.id + '"><div class="chat-item-container chat-item-container--reply"><div class="new-chat-item--input"></div></div></div></div>'); it.querySelector(".new-chat-item--input").append(m.el);
+    } else {
+      var p = chat[i - 1], head = !p || p.input || p.from !== m.from || p.to !== m.to || !!p.root !== !!m.root || !m.root && chat[i + 1] && chat[i + 1].root === m.id;
+      it = h('<div class="item"><div class="chat-item-container' + (m.root ? " chat-item-container--reply" : "") + '" data-id="' + m.id + '"></div></div>'); var c = it.firstChild;
+      if (head) c.append(h('<div class="new-chat-item__chat-info-header"><span class="chat-item__sender" data-userid="' + m.from + '" data-name="' + (m.from === ME ? "You" : people[m.from]) + '"></span>' + (m.root ? "" : '<span class="chat-item__receiver" data-userid="' + m.to + '" data-name="' + (m.to === ME ? "You" : people[m.to]) + '"></span>') + (m.to ? '<span class="chat-privately">(Direct Message)</span>' : "") + '<span class="new-chat-item__chat-info-time-stamp">10:0' + (i % 10) + " AM</span></div>"));
+      var box = h('<div class="new-chat-message__content"><div class="new-chat-message__text-box"><span class="t"></span><div class="new-chat-message__options"><button aria-label="Reply" class="new-chat-message__options-button"></button><div><button aria-label="Add reaction" class="new-chat-message__options-button new-chat-message__options-button--reaction"></button><div class="new-chat-message__options-vote"><div class="chat-vote-row"></div></div></div></div></div></div>');
+      box.querySelector(".t").textContent = m.text; box.querySelector("[aria-label=Reply]").onclick = function () { reply(m); };
+      if (window.noVotes) box.querySelector(".chat-vote-row").remove();
+      else { EMO.forEach(function (e, k) { var b = h('<button class="chat-vote-row__button"><img></button>'); b.firstChild.alt = e[0]; b.firstChild.src = svg(e[1]); b.onclick = function () { vote(m, k); }; box.querySelector(".chat-vote-row").append(b); });
+        var mb = h('<button class="chat-vote-row__more" aria-label="Show more emojis"></button>'); mb.onclick = function () { window.moreFor = m.id; }; box.querySelector(".chat-vote-row").append(mb); }
+      c.append(box);
+      var bt = h('<div class="new-chat-bottom-emojis"></div>');
+      Object.keys(m.votes).forEach(function (k) { var v = m.votes[k], b = h('<button class="new-chat-bottom-emojis__button' + (v.indexOf(ME) >= 0 ? " new-chat-bottom-emojis__button--self" : "") + '"><img><div class="new-chat-bottom-emojis__count">' + v.length + "</div></button>"); b.title = EMO[k][0]; b.firstChild.src = svg(EMO[k][1]); b.onclick = function () { vote(m, k); }; bt.append(b); });
+      c.append(bt);
+    }
+    it.setAttribute("data-index", i); it.style.top = i * H + "px"; pad.append(it);
+  });
+}
+sc.addEventListener("scroll", draw);
+add(1, 0, "Welcome everyone, can you all hear me?"); add(2, 0, "Loud and clear"); add(2, 0, "Slides look good too");
+add(1, ME, "Can you share the budget numbers?"); add(ME, 1, "Sure, one minute");
+add(2, ME, "Are you free after this?");
+for (var i = 0; i < 14; i++) add(i % 2 ? 1 : 2, 0, "Update number " + (i + 1));
+</script>
