@@ -7,18 +7,19 @@
   if (window.__zcsLoaded) return;
   window.__zcsLoaded = true;
   var D = document;
-  var VERSION = "1.1.2";
+  var VERSION = "1.2.0";
 
   var S = {
     msgs: {},        // id -> message
     order: [],       // ids in chat order
-    headers: {},     // data-index -> header info, for grouped messages without a header
     myId: null,
     open: null,      // null = conversation list, "all" or "u:<id>"
     seen: {},        // conv -> highest seq read
     on: true,
     seq: 0,
-    sending: false
+    sending: false,
+    reply: null,     // { conv, id } while replying to one message
+    pick: null       // { id, choices } while the reaction picker is open
   };
   var KEY = "zcs:" + location.pathname.split("/").slice(0, 3).join("/");
   try {
@@ -40,16 +41,43 @@
   function isMeName(n) { return n === "You" || n === "Me" || /\((me|you)\)$/i.test(n || ""); }
 
   // ---------- reading Zoom's chat ----------
-  function scan() {
-    var items = Array.prototype.slice.call(D.querySelectorAll(".chat-item-container"));
-    if (!items.length) return false;
-    items = items.map(function (el) {
-      var w = el.parentElement;
-      return { el: el, idx: +(w && w.getAttribute("data-index")) || 0 };
+  // Zoom's rendered chat rows, top to bottom. Its open reply boxes sit in this list
+  // too, and have no data-id of their own.
+  function rows() {
+    return Array.prototype.map.call(D.querySelectorAll(".chat-item-container"), function (el) {
+      var w = el.closest("[data-index]");
+      return { el: el, idx: +(w && w.getAttribute("data-index")) || 0, id: el.getAttribute("data-id") || "" };
     }).sort(function (a, b) { return a.idx - b.idx; });
+  }
+  function isReplyRow(el) { return el.classList.contains("chat-item-container--reply"); }
+
+  function readReactions(el) {
+    return Array.prototype.map.call(el.querySelectorAll(".new-chat-bottom-emojis__button"), function (b) {
+      var img = b.querySelector("img");
+      return {
+        src: img ? img.src : "", name: b.title || (img && img.alt) || "",
+        n: +txt(b.querySelector(".new-chat-bottom-emojis__count")) || 1,
+        me: b.classList.contains("new-chat-bottom-emojis__button--self")
+      };
+    });
+  }
+
+  function scan() {
+    var items = rows();
+    if (!items.length) return false;
     var changed = false;
-    items.forEach(function (o) {
-      var el = o.el, id = el.getAttribute("data-id") || el.id;
+    items.forEach(function (o, i) {
+      var el = o.el, id = o.id;
+      if (!id) return;
+      var known = S.msgs[id];
+      if (known) {
+        var now = readReactions(el);
+        if (JSON.stringify(now) !== JSON.stringify(known.reacts || [])) { known.reacts = now; changed = true; }
+        return;
+      }
+      // The message just above, if Zoom has it rendered. Row numbers shift when a
+      // reply is added mid-list, so nothing is remembered by row number.
+      var above = i && items[i - 1].idx === o.idx - 1 ? S.msgs[items[i - 1].id] : null;
       var hs = el.querySelector(".chat-item__sender"), hr = el.querySelector(".chat-item__receiver");
       var head;
       if (hs) {
@@ -59,22 +87,49 @@
           dm: !!el.querySelector(".chat-privately") || !!(hr && hr.getAttribute("data-userid") && hr.getAttribute("data-userid") !== "0"),
           time: txt(el.querySelector(".new-chat-item__chat-info-time-stamp"))
         };
-        S.headers[o.idx] = head;
-      } else {
-        for (var i = o.idx - 1; i >= Math.max(0, o.idx - 200); i--) if (S.headers[i]) { head = S.headers[i]; break; }
-      }
-      if (!head || !id || S.msgs[id]) return;
+      } else if (above) head = { fromId: above.fromId, from: above.from, toId: above.toId, to: above.to, dm: above.dm, time: above.time };
+      if (!head) return;
       if (isMeName(head.to) && head.toId) S.myId = head.toId;
       if (isMeName(head.from) && head.fromId) S.myId = head.fromId;
+      // Zoom doesn't show who a threaded reply went to, so take that from the
+      // message that started the thread. Otherwise private replies look public.
+      var rootId = null;
+      if (isReplyRow(el)) {
+        var start = above && S.msgs[above.root || above.id];
+        if (start) {
+          rootId = start.id;
+          head.dm = start.dm;
+          if (!start.dm) { head.toId = "0"; head.to = "Everyone"; }
+          else if (mine(head)) { head.toId = mine(start) ? start.toId : start.fromId; head.to = partnerName(start); }
+        } else if (!hr && head.dm && mine(head)) return; // read it once the thread's start is in view
+      }
       var box = el.querySelector(".new-chat-message__text-box") || el.querySelector(".new-chat-message__content");
       var body = txt(box);
       if (!body) { var f = el.querySelector("a[download], .chat-file, [class*=file]"); body = f ? "[File] " + txt(f) : "[Attachment]"; }
-      S.msgs[id] = { id: id, seq: ++S.seq, fromId: head.fromId, from: head.from, toId: head.toId, to: head.to, dm: head.dm, time: head.time, text: body };
+      S.msgs[id] = { id: id, seq: ++S.seq, fromId: head.fromId, from: head.from, toId: head.toId, to: head.to, dm: head.dm, time: head.time, text: body, root: rootId, reacts: readReactions(el) };
       S.order.push(id);
+      added++;
       changed = true;
     });
     if (changed) { save(); render(); }
+    noticeGaps(items[items.length - 1].idx);
     return true;
+  }
+
+  // A threaded reply lands next to the message it answers, often out of view. The
+  // list then grows by more rows than were read, so go through it again.
+  var added = 0, lastIdx = null, gap = false;
+  function noticeGaps(idx) {
+    var sc = scroller();
+    if (!sc || sc.scrollTop + sc.clientHeight < sc.scrollHeight - 5) return;
+    if (lastIdx !== null && idx - lastIdx > added) gap = true;
+    lastIdx = idx; added = 0;
+    fillGaps();
+  }
+  function fillGaps() {
+    if (!gap || !S.on || S.sending || sweep.busy) return; // don't scroll Zoom's list while they're using it
+    gap = false;
+    job(function () { sweep(); return until(function () { return !sweep.busy; }, 30000); });
   }
 
   function mine(m) { return (S.myId && m.fromId === S.myId) || isMeName(m.from); }
@@ -85,9 +140,13 @@
   }
   function partnerName(m) { return mine(m) ? m.to : m.from; }
 
+  function scroller() { return D.querySelector(".chat-container [data-virtuoso-scroller]") || D.querySelector("[data-virtuoso-scroller]"); }
+  // Zoom only renders new messages while its list is at the bottom.
+  function toBottom() { var sc = scroller(); if (sc) sc.scrollTop = sc.scrollHeight; }
+
   // Walks Zoom's chat list top to bottom once so earlier messages get read too.
   function sweep() {
-    var sc = D.querySelector(".chat-container [data-virtuoso-scroller]") || D.querySelector("[data-virtuoso-scroller]");
+    var sc = scroller();
     if (!sc || sweep.busy) return;
     sweep.busy = true;
     var y = 0;
@@ -112,25 +171,80 @@
 
   // ---------- sending through Zoom's own box ----------
   function wait(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
-  function receiverNow() { return txt(D.querySelector(".chat-receiver-list__receiverName")); }
+  // Checks fn until it returns something, for up to ms.
+  function until(fn, ms) {
+    var end = Date.now() + ms;
+    return (function look() {
+      var v = fn();
+      if (v || Date.now() > end) return Promise.resolve(v || null);
+      return wait(50).then(look);
+    })();
+  }
+  // Anything that scrolls or clicks in Zoom's chat runs one at a time, and leaves
+  // Zoom's list at the bottom.
+  var jobs = Promise.resolve();
+  function job(fn) {
+    var p = jobs.then(function () { return until(function () { return !sweep.busy; }, 30000); }).then(fn);
+    jobs = p.then(toBottom, toBottom);
+    return p;
+  }
+
+  function receiverNow() { return txt(D.querySelector(".chat-receiver-list__receiverName") || D.querySelector(".chat-receiver-list__read-only-receiver")); }
+  // Hosts see "Everyone in Meeting" in the menu; it reads "Everyone" once picked.
+  function isAll(name) { return name === "Everyone" || name === "Meeting Group Chat"; }
+  function receiverIs(name) { return isAll(name) ? isAll(receiverNow()) : receiverNow() === name; }
 
   function pickReceiver(name) {
-    if (receiverNow() === name) return Promise.resolve();
+    if (receiverIs(name)) return Promise.resolve();
     var btn = D.querySelector("#chatReceiverMenu");
-    if (!btn) return Promise.reject(new Error("Zoom's chat box isn't open."));
+    if (!btn) return Promise.reject(new Error(receiverNow() ? "Zoom only lets you message " + receiverNow() + " here. Nothing was sent." : "Zoom's chat box isn't open."));
     if (btn.getAttribute("aria-expanded") !== "true") btn.click();
-    return wait(350).then(function () {
-      var hits = Array.prototype.filter.call(D.querySelectorAll("a.chat-receiver-list__menu-item"), function (a) {
-        return txt(a.querySelector(".chat-receiver-list__label")) === name;
+    function hits() {
+      return Array.prototype.filter.call(D.querySelectorAll("a.chat-receiver-list__menu-item"), function (a) {
+        var t = txt(a.querySelector(".chat-receiver-list__label"));
+        return isAll(name) ? isAll(t) || /^(Everyone|Meeting Group Chat) in Meeting$/.test(t) : t === name;
       });
-      if (hits.length !== 1) {
+    }
+    return until(function () { return hits().length; }, 1000).then(function () {
+      var h = hits();
+      if (h.length !== 1) {
         if (btn.getAttribute("aria-expanded") === "true") btn.click();
-        throw new Error(hits.length ? "Two people are named \"" + name + "\". Use Zoom's chat to pick the right one." : name + " isn't in the meeting anymore, so you can't message them.");
+        throw new Error(h.length ? "Two people are named \"" + name + "\". Use Zoom's chat to pick the right one." : name + " isn't in the meeting anymore, so you can't message them.");
       }
-      hits[0].click();
-      return wait(250);
-    }).then(function () {
-      if (receiverNow() !== name) throw new Error("Couldn't set Zoom's chat to " + name + ". Nothing was sent.");
+      h[0].click();
+      return until(function () { return receiverIs(name); }, 1000);
+    }).then(function (ok) {
+      if (!ok) throw new Error("Couldn't set Zoom's chat to " + name + ". Nothing was sent.");
+    });
+  }
+
+  // Zoom's main chat box, not a reply or edit box inside the message list.
+  function mainEditor() {
+    return Array.prototype.filter.call(D.querySelectorAll(".chat-rtf-box__editor-wrapper [contenteditable=true]"), function (e) {
+      return !e.closest(".chat-item-container");
+    })[0] || null;
+  }
+
+  // Types into one of Zoom's boxes and presses its Send button. getEd returns the
+  // box only while it still goes to the right place, and is asked again right
+  // before sending.
+  function typeAndSend(getEd, text) {
+    var ed = getEd();
+    if (!ed) return Promise.reject(new Error("Zoom's chat box isn't available."));
+    ed.focus();
+    D.execCommand("selectAll", false, null);
+    D.execCommand("insertText", false, text.replace(/\s*\n\s*/g, " "));
+    function sendBtn() { var w = ed.closest(".chat-rtf-box__chat-textarea-wrapper"); return w && w.querySelector(".chat-rtf-box__send"); }
+    return until(function () { var b = sendBtn(); return txt(ed) && b && !b.disabled; }, 1000).then(function () {
+      if (getEd() !== ed) throw new Error("Zoom's chat changed recipient. Nothing was sent.");
+      if (!txt(ed)) throw new Error("Couldn't put the message into Zoom's chat box.");
+      // Zoom's own Send button is the most reliable; Enter is the fallback.
+      var b = sendBtn();
+      if (b && !b.disabled) b.click();
+      else ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
+      return until(function () { return !ed.isConnected || !txt(ed); }, 2000);
+    }).then(function (ok) {
+      if (!ok) throw new Error("Zoom didn't take the message. It's still in Zoom's chat box (Zoom view).");
     });
   }
 
@@ -143,25 +257,107 @@
     }
     if (!target) return Promise.reject(new Error("No one to send to."));
     openZoomChat();
-    return wait(zoomChat() ? 0 : 600).then(function () { return pickReceiver(target); }).then(function () {
-      var ed = D.querySelector(".chat-rtf-box__editor-wrapper [contenteditable=true]");
-      if (!ed) throw new Error("Zoom's chat box isn't available.");
-      if (receiverNow() !== target) throw new Error("Zoom's chat changed recipient. Nothing was sent.");
-      ed.focus();
-      D.execCommand("selectAll", false, null);
-      D.execCommand("insertText", false, text.replace(/\s*\n\s*/g, " "));
-      return wait(150).then(function () {
-        if (receiverNow() !== target) throw new Error("Zoom's chat changed recipient. Nothing was sent.");
-        if (!txt(ed)) throw new Error("Couldn't put the message into Zoom's chat box.");
-        // Zoom's own Send button is the most reliable; Enter is the fallback.
-        var sb = D.querySelector(".chat-rtf-box__send");
-        if (sb && !sb.disabled) sb.click();
-        else ed.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", code: "Enter", keyCode: 13, which: 13, bubbles: true, cancelable: true }));
-        return wait(700);
-      }).then(function () {
-        if (txt(ed)) throw new Error("Zoom didn't take the message. It's still in Zoom's chat box (Zoom view).");
-      });
+    return until(mainEditor, 1500).then(function () { return pickReceiver(target); }).then(function () {
+      return typeAndSend(function () { return receiverIs(target) ? mainEditor() : null; }, text);
     });
+  }
+
+  // ---------- replying and reacting, using Zoom's own buttons on the message ----------
+  function rowOf(id) { return rows().filter(function (o) { return o.id === id; }).map(function (o) { return o.el; })[0] || null; }
+
+  // Finds a message in Zoom's list, scrolling through it if it isn't rendered.
+  function locate(id) {
+    var el = rowOf(id), sc = scroller();
+    if (el) return Promise.resolve(el);
+    var y = 0;
+    function step() {
+      if (!sc || y >= sc.scrollHeight) throw new Error("Couldn't find that message in Zoom's chat.");
+      sc.scrollTop = y;
+      y += Math.max(80, sc.clientHeight * 0.8);
+      return wait(100).then(function () { scan(); return rowOf(id) || step(); });
+    }
+    return Promise.resolve().then(step);
+  }
+
+  // Zoom's open reply box for the thread that starts at rootId.
+  function replyEditor(rootId) {
+    var rs = rows();
+    for (var i = 0; i < rs.length; i++) {
+      var box = rs[i].el.querySelector(".new-chat-item--input");
+      if (!box) continue;
+      for (var j = i - 1; j >= 0 && !rs[j].id; j--);
+      var m = j >= 0 && S.msgs[rs[j].id];
+      if (m && (m.root || m.id) === rootId) return box.querySelector("[contenteditable=true]");
+    }
+    return null;
+  }
+
+  function sendReply(id, text) {
+    var m = S.msgs[id], rootId = m.root || m.id;
+    return locate(id).then(function (el) {
+      var b = el.querySelector(".new-chat-message__options button[aria-label=Reply]");
+      if (!b) throw new Error("Zoom doesn't offer Reply on this message.");
+      b.click();
+      return until(function () { return replyEditor(rootId); }, 2000);
+    }).then(function (ed) {
+      if (!ed) throw new Error("Zoom didn't open a reply box for this message. Nothing was sent.");
+      return typeAndSend(function () { return replyEditor(rootId); }, text);
+    }).then(function () {
+      // Read the new reply while Zoom still has it on screen.
+      var n = S.order.length;
+      return until(function () { scan(); return S.order.length > n; }, 1500);
+    });
+  }
+
+  function voteButtons(el) {
+    return Array.prototype.filter.call(el.querySelectorAll(".chat-vote-row__button"), function (b) { return b.querySelector("img"); });
+  }
+  function openPicker(id) {
+    if (S.pick && S.pick.id === id) { S.pick = null; render(); return; }
+    job(function () {
+      return locate(id).then(function (el) {
+        var choices = voteButtons(el).map(function (b) { var i = b.querySelector("img"); return { name: i.alt, src: i.src }; });
+        if (!choices.length) throw new Error("Zoom isn't offering reactions on this message. The host may have turned them off.");
+        S.pick = { id: id, choices: choices, more: !!el.querySelector(".chat-vote-row__more") };
+        render();
+      });
+    }).catch(function (x) { toast(x.message, true); });
+  }
+  // find(el) returns the Zoom button to press on that message.
+  function pressReaction(id, find) {
+    S.pick = null; render();
+    job(function () {
+      return locate(id).then(function (el) {
+        var b = find(el);
+        if (!b) throw new Error("Zoom didn't offer that reaction. Nothing was changed.");
+        var before = JSON.stringify(readReactions(el));
+        b.click();
+        return until(function () { var r = rowOf(id); return r && JSON.stringify(readReactions(r)) !== before; }, 2000);
+      }).then(function (ok) {
+        scan();
+        if (!ok) throw new Error("Zoom didn't confirm the reaction. Check it in Zoom view.");
+      });
+    }).catch(function (x) { toast(x.message, true); });
+  }
+  function react(id, choice) {
+    pressReaction(id, function (el) { return voteButtons(el).filter(function (b) { return b.querySelector("img").src === choice.src; })[0]; });
+  }
+  function toggleReaction(id, r) {
+    pressReaction(id, function (el) {
+      return Array.prototype.filter.call(el.querySelectorAll(".new-chat-bottom-emojis__button"), function (b) {
+        var i = b.querySelector("img"); return i && i.src === r.src;
+      })[0];
+    });
+  }
+  // Zoom's full emoji picker opens in Zoom's own view, on the same message.
+  function moreReactions(id) {
+    S.pick = null;
+    // Not a job(): the list has to stay on this message while the picker is open.
+    jobs.then(function () { return locate(id); }).then(function (el) {
+      S.on = false; save(); render();
+      var b = el.querySelector(".chat-vote-row__more");
+      if (b) b.click();
+    }).catch(function (x) { toast(x.message, true); render(); });
   }
 
   // ---------- pinning someone's video (double-click a name) ----------
@@ -305,6 +501,15 @@
     "#zcs .send{background:#0e72ed;color:#fff;font-weight:600;padding:8px 12px}#zcs .send:disabled{opacity:.5}" +
     "#zcs .to{padding:4px 10px 0;font-size:11px;color:#aaa}#zcs .to b{color:#ffd166}" +
     "#zcs .err{color:#ff8a8a;font-size:12px;padding:0 10px 6px}" +
+    "#zcs .line{display:flex;align-items:center;gap:4px;max-width:100%}#zcs .line.me{flex-direction:row-reverse}#zcs .line .msg{min-width:0}" +
+    "#zcs .acts{display:flex;gap:2px;opacity:0;flex:none}#zcs .line:hover .acts,#zcs .acts:focus-within{opacity:1}" +
+    "@media (hover:none){#zcs .acts{opacity:1}}" +
+    "#zcs .acts button{background:none;padding:2px 5px;font-size:14px;line-height:1.2}#zcs .acts button:hover{background:#3a3a3a}" +
+    "#zcs .quote{font-size:11px;color:#9a9a9a;border-left:2px solid #555;padding-left:6px;max-width:80%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#zcs .quote.me{align-self:flex-end}" +
+    "#zcs .reacts,#zcs .pick{display:flex;flex-wrap:wrap;gap:4px}#zcs .reacts.me,#zcs .pick.me{align-self:flex-end}" +
+    "#zcs .reacts button{display:flex;align-items:center;gap:4px;padding:1px 7px;border:1px solid #3a3a3a;border-radius:10px;font-size:11px}#zcs .reacts button.on{border-color:#4ea1ff;background:#17324f}" +
+    "#zcs .reacts img{width:15px;height:15px}#zcs .pick{background:#2a2a2a;border:1px solid #3a3a3a;border-radius:10px;padding:4px}#zcs .pick button{background:none;padding:3px 5px}#zcs .pick button:hover{background:#3a3a3a}#zcs .pick img{width:22px;height:22px;display:block}" +
+    "#zcs .rebar{display:flex;align-items:center;gap:8px;padding:6px 10px 0;font-size:12px;color:#bbb}#zcs .rebar span{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}#zcs .rebar button{padding:2px 7px}" +
     "#zcs-toast{position:absolute;left:10px;right:10px;bottom:64px;z-index:60;background:#333;color:#fff;border-radius:8px;padding:8px 10px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.4)}#zcs-toast.bad{background:#5a1f22}" +
     "#zcs-restore{position:absolute;top:6px;right:44px;z-index:51;font:12px Segoe UI,sans-serif;border:0;border-radius:6px;background:#0e72ed;color:#fff;padding:4px 9px;cursor:pointer}";
 
@@ -320,7 +525,7 @@
     if (getComputedStyle(host).position === "static") host.style.position = "relative";
     root = el("div"); root.id = "zcs";
     restoreBtn = el("button", null, "Split view"); restoreBtn.id = "zcs-restore";
-    restoreBtn.onclick = function () { S.on = true; save(); render(); };
+    restoreBtn.onclick = function () { S.on = true; save(); render(); fillGaps(); };
     host.appendChild(root); host.appendChild(restoreBtn);
     // Keep typing here from triggering Zoom's keyboard shortcuts.
     ["keydown", "keyup", "keypress"].forEach(function (t) { root.addEventListener(t, function (e) { e.stopPropagation(); }); });
@@ -335,10 +540,14 @@
     if (!S.on) return;
     var keepDraft = ui.box ? ui.box.value : "";
     var keepConv = ui.conv;
+    var caret = ui.box && D.activeElement === ui.box ? [ui.box.selectionStart, ui.box.selectionEnd] : null;
+    // Stay put if they've scrolled up; otherwise follow the newest message.
+    var old = root.querySelector(".scroll");
+    var keepTop = old && S.open && keepConv === S.open && old.scrollHeight - old.scrollTop - old.clientHeight > 40 ? old.scrollTop : null;
     root.textContent = "";
     var top = el("div", "top");
     if (S.open) {
-      var back = el("button", "back", "‹ Chats"); back.onclick = function () { S.open = null; render(); };
+      var back = el("button", "back", "‹ Chats"); back.onclick = function () { S.open = null; S.reply = S.pick = null; render(); };
       top.append(back);
     }
     var c = convs();
@@ -350,6 +559,8 @@
     top.append(zv);
     root.append(top);
     if (!S.open) renderList(c); else renderThread(S.open, keepConv === S.open ? keepDraft : "");
+    if (keepTop != null) root.querySelector(".scroll").scrollTop = keepTop;
+    if (caret && S.open && keepConv === S.open && ui.box) { ui.box.focus(); ui.box.setSelectionRange(caret[0], caret[1]); }
     ui.conv = S.open;
   }
 
@@ -379,6 +590,12 @@
     root.append(sc);
   }
 
+  function emojiBtn(e, fn) {
+    var b = el("button"); b.title = e.name; b.onclick = fn;
+    if (e.src) { var i = el("img"); i.src = e.src; i.alt = e.name; b.append(i); } else b.append(D.createTextNode(e.name));
+    return b;
+  }
+
   function renderThread(conv, draft) {
     var ms = list(conv);
     var sc = el("div", "scroll"), th = el("div", "thread");
@@ -392,7 +609,33 @@
         else w.textContent = "You · " + m.time;
         th.append(w);
       }
-      th.append(el("div", "msg" + (me ? " me" : ""), m.text));
+      var side = me ? " me" : "", start = m.root && S.msgs[m.root];
+      if (start) th.append(el("div", "quote" + side, "↩ " + (mine(start) ? "You" : start.from) + ": " + start.text));
+      var line = el("div", "line" + side), acts = el("div", "acts");
+      var rx = el("button", null, "☺"); rx.title = "Add reaction"; rx.setAttribute("aria-label", "Add reaction");
+      rx.onclick = function () { openPicker(m.id); };
+      var rp = el("button", null, "↩"); rp.title = "Reply to this message"; rp.setAttribute("aria-label", "Reply to this message");
+      rp.onclick = function () { S.reply = { conv: conv, id: m.id }; render(); if (ui.box) ui.box.focus(); };
+      acts.append(rx, rp);
+      line.append(el("div", "msg" + side, m.text), acts);
+      line.style.alignSelf = me ? "flex-end" : "flex-start";
+      th.append(line);
+      if (S.pick && S.pick.id === m.id) {
+        var pk = el("div", "pick" + side);
+        S.pick.choices.forEach(function (c) { pk.append(emojiBtn(c, function () { react(m.id, c); })); });
+        if (S.pick.more) { var mo = el("button", null, "More…"); mo.title = "Open Zoom's full emoji picker"; mo.onclick = function () { moreReactions(m.id); }; pk.append(mo); }
+        th.append(pk);
+      }
+      if (m.reacts && m.reacts.length) {
+        var rs = el("div", "reacts" + side);
+        m.reacts.forEach(function (r) {
+          var b = emojiBtn(r, function () { toggleReaction(m.id, r); });
+          b.append(D.createTextNode(String(r.n)));
+          if (r.me) b.className = "on";
+          rs.append(b);
+        });
+        th.append(rs);
+      }
       prev = m;
     });
     if (!ms.length) th.append(el("div", "empty", "No messages yet."));
@@ -405,9 +648,16 @@
     to.append(el("b", null, conv === "all" ? "Everyone" : (last ? partnerName(last) : "")));
     if (conv !== "all") to.append(D.createTextNode(" (private)"));
     root.append(to);
+    var target = S.reply && S.reply.conv === conv ? S.msgs[S.reply.id] : null;
+    if (target) {
+      var bar = el("div", "rebar");
+      bar.append(el("span", null, "↩ Replying to " + (mine(target) ? "yourself" : target.from) + ": " + target.text));
+      var x = el("button", null, "✕"); x.title = "Cancel reply"; x.setAttribute("aria-label", "Cancel reply"); x.onclick = function () { S.reply = null; render(); };
+      bar.append(x); root.append(bar);
+    }
     var f = el("form");
     var box = el("textarea"); box.rows = 1;
-    if (S.sending) { /* keep the Send button disabled while a send is in progress */ } box.placeholder = conv === "all" ? "Message everyone…" : "Private message…"; box.value = draft || "";
+    if (S.sending) { /* keep the Send button disabled while a send is in progress */ } box.placeholder = target ? "Write a reply…" : conv === "all" ? "Message everyone…" : "Private message…"; box.value = draft || "";
     var btn = el("button", "send", S.sending ? "Sending…" : "Send"); btn.type = "submit"; btn.disabled = !!S.sending;
     var err = el("div", "err", S.err && S.errConv === conv ? S.err : "");
     f.append(box, btn);
@@ -419,9 +669,10 @@
       var t = box.value.trim();
       if (!t || S.sending) return;
       S.sending = true; btn.disabled = true; err.textContent = ""; S.err = "";
-      send(conv, t).then(function () { if (ui.box) ui.box.value = ""; box.value = ""; ui.box = null; })
+      var replyTo = S.reply && S.reply.conv === conv ? S.reply.id : null;
+      job(function () { return replyTo ? sendReply(replyTo, t) : send(conv, t); }).then(function () { S.reply = null; if (ui.box && ui.box.value.trim() === t) ui.box.value = ""; })
         .catch(function (x) { S.err = x.message || String(x); S.errConv = conv; var e2 = root.querySelector(".err"); if (e2) e2.textContent = S.err; })
-        .then(function () { S.sending = false; btn.disabled = false; setTimeout(function () { scan(); render(); var b = root.querySelector("textarea"); if (b) b.focus(); }, 300); });
+        .then(function () { S.sending = false; btn.disabled = false; setTimeout(function () { scan(); render(); fillGaps(); var b = root.querySelector("textarea"); if (b) b.focus(); }, 300); });
     };
     sc.scrollTop = sc.scrollHeight;
     if (D.activeElement === D.body || !D.activeElement) setTimeout(function () { box.focus(); }, 0);
@@ -441,6 +692,7 @@
   function start() {
     if (!D.body) return setTimeout(start, 500);
     mo.observe(D.body, { childList: true, subtree: true });
+    mount(); // in case the chat is already open
   }
   start();
   window.__zcs = { version: VERSION, state: S, sweep: sweep };
