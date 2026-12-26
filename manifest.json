@@ -1,0 +1,14 @@
+{
+  "manifest_version": 3,
+  "name": "Zoom Chat Split",
+  "version": "1.1.2",
+  "description": "Splits Zoom web meeting chat into Everyone and one conversation per person for direct messages.",
+  "content_scripts": [
+    {
+      "matches": ["https://app.zoom.us/wc/*", "https://*.zoom.us/wc/*"],
+      "js": ["split.js"],
+      "all_frames": true,
+      "run_at": "document_idle"
+    }
+  ]
+}
